@@ -121,7 +121,8 @@
   const CLIENT_STORAGE_KEY = 'mk_pplx_api_key_v1';
   const CLIENT_DISCONNECTED_FLAG = 'mk_pplx_disconnected_v1';
   const CLIENT_USAGE_KEY = 'mk_pplx_usage_stats_v2';
-  const CLIENT_TREND_CACHE_KEY = 'mk_pplx_trend_cache_v16';
+  const CLIENT_TREND_CACHE_KEY = 'mk_pplx_trend_cache_v17';
+  const CLIENT_TREND_HISTORY_KEY = 'mk_pplx_trend_history_v1';
   try {
     localStorage.removeItem('mk_pplx_usage_stats_v1');
     localStorage.removeItem('mk_pplx_trend_cache_v5');
@@ -135,7 +136,33 @@
     localStorage.removeItem('mk_pplx_trend_cache_v13');
     localStorage.removeItem('mk_pplx_trend_cache_v14');
     localStorage.removeItem('mk_pplx_trend_cache_v15');
+    localStorage.removeItem('mk_pplx_trend_cache_v16');
   } catch (e) {}
+
+  function loadTrendRefreshHistory() {
+    try {
+      const raw = localStorage.getItem(CLIENT_TREND_HISTORY_KEY);
+      if (!raw) return { cycle: 0, urls: [], keywords: [] };
+      const parsed = JSON.parse(raw);
+      return {
+        cycle: Number(parsed?.cycle) || 0,
+        urls: Array.isArray(parsed?.urls) ? parsed.urls.slice(0, 180) : [],
+        keywords: Array.isArray(parsed?.keywords) ? parsed.keywords.slice(0, 180) : []
+      };
+    } catch (e) {
+      return { cycle: 0, urls: [], keywords: [] };
+    }
+  }
+
+  function saveTrendRefreshHistory({ cycle = 0, urls = [], keywords = [] } = {}) {
+    try {
+      localStorage.setItem(CLIENT_TREND_HISTORY_KEY, JSON.stringify({
+        cycle: Number(cycle) || 0,
+        urls: Array.from(new Set(urls.filter(Boolean))).slice(0, 180),
+        keywords: Array.from(new Set(keywords.filter(Boolean))).slice(0, 180)
+      }));
+    } catch (e) {}
+  }
   const CLIENT_WORKS_STORAGE_KEY = 'mk_pplx_saved_works_v1';
   const CLIENT_HISTORY_BACKUP_KEY = 'mk_pplx_work_history_backup_v1';
   const CLIENT_UI_STATE_KEY = 'mk_pplx_ui_state_v1';
@@ -358,8 +385,10 @@
   function recordClientPerplexityUsage(usage = {}, callType = 'draft') {
     const safeUsage = (usage && typeof usage === 'object') ? usage : {};
     const stats = getClientUsageStats();
-    const pTokens = Number(safeUsage.input_tokens || safeUsage.prompt_tokens) || 950;
-    const cTokens = Number(safeUsage.output_tokens || safeUsage.completion_tokens) || 1450;
+    const rawP = Number(safeUsage.input_tokens ?? safeUsage.prompt_tokens);
+    const rawC = Number(safeUsage.output_tokens ?? safeUsage.completion_tokens);
+    const pTokens = Number.isFinite(rawP) && rawP >= 0 ? rawP : 950;
+    const cTokens = Number.isFinite(rawC) && rawC >= 0 ? rawC : 1450;
     stats.model = getSelectedWriterModel();
     if (callType === 'trend') {
       stats.totalCalls += 1;
@@ -769,9 +798,54 @@
     return TRUSTED_KOREAN_PRESS_REGEX.test(cleanFb) ? cleanFb : '';
   }
 
+  const TRUSTED_KOREAN_PRESS_DOMAIN_POOLS = [
+    ['mk.co.kr', 'hankyung.com', 'yna.co.kr', 'news1.kr', 'edaily.co.kr', 'mt.co.kr', 'etnews.com', 'heraldcorp.com'],
+    ['newsis.com', 'sedaily.com', 'fnnews.com', 'asiae.co.kr', 'chosun.com', 'donga.com', 'joongang.co.kr', 'newspim.com'],
+    ['seoul.co.kr', 'munhwa.com', 'kmib.co.kr', 'segye.com', 'hankookilbo.com', 'dt.co.kr', 'zdnet.co.kr', 'inews24.com']
+  ];
+
+  function sanitizeArticleUrl(rawUrl = '') {
+    let s = String(rawUrl || '').trim();
+    if (!s) return '';
+    s = s.replace(/(?:&amp;?|&)+$/gi, '');
+    if (/newsis\.com\/view\/NISX\d+_\d+/i.test(s)) {
+      const m = s.match(/https?:\/\/[^?]+/i);
+      if (m) s = m[0].replace(/:\/\/(?:mobile|nwww)\.newsis\.com\//i, '://www.newsis.com/');
+    }
+    s = s.replace(/:\/\/www\d\.edaily\.co\.kr\//i, '://www.edaily.co.kr/');
+    s = s.replace(/[?&](?:ref=sedailyEng|OutUrl=nate|daumarticle|input=\w+)$/i, '');
+    return s;
+  }
+
+  function cleanPressHeadlineText(rawTitle = '') {
+    let t = String(rawTitle || '')
+      .replace(/&amp;amp;/gi, '&')
+      .replace(/&amp;?/gi, '&')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#0*39;|&apos;/gi, "'")
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .trim();
+    t = t.replace(/\s*[-|ㅣ]\s*(?:경제|산업|생활|유통|사회|문화)?\s*[-|ㅣ]?\s*(?:매일경제|한국경제|서울경제|머니투데이|아시아경제|헤럴드경제|파이낸셜뉴스|이데일리|조선비즈|조선일보|중앙일보|동아일보|연합뉴스TV|연합뉴스|뉴시스|뉴스1|전자신문|디지털타임스|지디넷코리아|아이뉴스24|뉴스핌|서울신문|문화일보|국민일보|세계일보|한국일보|한겨레|경향신문|MK|Chosunbiz).*$/i, '').trim();
+    t = t.replace(/^(?:\[[^\]]{1,16}\]\s*)+/, '').trim();
+    t = t.replace(/\s*\[[^\]]{2,20}\]$/, '').trim();
+    return t;
+  }
+
+  function isUsablePressHeadlineText(title = '') {
+    if (!title || title.length < 9) return false;
+    const koreanChars = (title.match(/[가-힣]/g) || []).length;
+    if (koreanChars < 6) return false;
+    if (/많이\s*본\s*뉴스|산업\s*뉴스|경제\s*뉴스|생활\s*보도자료|공감언론|언론사별\s*뉴스|최신뉴스|신상잇슈|오늘의\s*주요뉴스|세계청년대회/.test(title)) return false;
+    if (/\[(?:부고|인사|동정|포토|사진|단신|신상브리핑|브리핑)\]|부고|인사|동정|주가|코스피|사망|별세|사고|구속|재판|영업이익|적자|유출|해킹|배상|소송|체질\s*개선|돌파구\s*찾는다|공장\s*증설/.test(title)) return false;
+    if (/(?:['‘"“]?이곳['’"”]?|\b이\s*(?:케이크|제품|브랜드|음료|과자|카페|식당|매장|화장품)\b|뭐가\s*들었길래|뭐길래)/.test(title)) return false;
+    if ((title.match(/,/g) || []).length >= 3 && /외|外|브리핑/.test(title)) return false;
+    return true;
+  }
+
   function isRealArticleUrl(u) {
     if (!u || typeof u !== 'string') return false;
-    const s = u.trim();
+    const s = sanitizeArticleUrl(u);
     if (!/^https?:\/\//i.test(s)) return false;
     // 검색 결과 페이지 URL 배제
     if (s.includes('news.google.com/search') || s.includes('google.com/search') || s.includes('search.naver.com/search')) {
@@ -781,8 +855,8 @@
     if (/tistory\.com|blog\.naver\.com|post\.naver\.com|cafe\.naver\.com|brunch\.co\.kr|velog\.io|aeobot\.ai|howbuzzy\.com|seoulstart\.com|syioknya|mognavi|excite\.co\.jp|lawson\.co\.jp|koreancenter\.or\.kr|dcinside\.com|fmkorea\.com|theqoo\.net|instiz\.net|namu\.wiki|wikipedia\.org|youtube\.com|instagram\.com|tiktok\.com|facebook\.com|twitter\.com|x\.com/i.test(s)) {
       return false;
     }
-    // 개별 기사가 아닌 카테고리/아카이브/목록 페이지 배제 (예: /archive/20261124, /industry/1216?page=1, /popups/)
-    if (/\/archive\/|\/popups\/|\/category\/|\/tag\/|[?&]page=\d+$|^https?:\/\/[^/]+\/?$/i.test(s)) {
+    // 영문판(/en/), 랭킹/목록/검색 페이지, 포토 단신(NISI/PYH), 카테고리/아카이브 페이지 원천 배제
+    if (/\/en\/|\/\/en\.|\/en-|[?&]outputType=native|\/ranking\/|newsis\.com\/view\/NISI|yna\.co\.kr\/view\/PYH|\/archive\/|\/popups\/|\/category\/|\/tag\/|\/list\/|\/search\/|\/search\?|\/recent\?|\/MediaList|\/hotissue\/|[?&]page=\d+|[?&]cid=\d+|^https?:\/\/[^/]+\/?$/i.test(s)) {
       return false;
     }
     return true;
@@ -957,86 +1031,90 @@
     };
   }
 
-  // 선택한 키워드(실시간 트렌드 또는 월별 마케팅 캘린더 주제)에 대해 실제 국내 주요 언론사 보도(Google News RSS) 원문을 즉시 검색·검증하는 함수
+  // 브라우저에서 외부 무료 CORS 프록시(503/520 장애 빈발)를 전혀 거치지 않고,
+  // Perplexity 공식 CORS 지원 API의 search_domain_filter로 국내 주요 언론사 24곳의 실제 기사 원문만 초고속(2초대) 직결 검색하는 엔진
+  async function sonarKoreanPressMicroSearch(query = '', domains = [], recency = 'week', apiKey = '', usageCallType = 'trend_part') {
+    const q = String(query || '').trim();
+    if (!q) return [];
+    const primaryKey = String(apiKey || getClientPerplexityKey() || '').trim();
+    const fallbackKey = getDefaultTeamKey();
+    const keysToTry = [];
+    if (primaryKey) keysToTry.push(primaryKey);
+    if (fallbackKey && fallbackKey !== primaryKey) keysToTry.push(fallbackKey);
+
+    for (const key of keysToTry) {
+      try {
+        const res = await fetchWithTimeout('https://api.perplexity.ai/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${key}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            model: 'sonar',
+            search_recency_filter: recency || 'week',
+            search_domain_filter: Array.isArray(domains) && domains.length > 0 ? domains : TRUSTED_KOREAN_PRESS_DOMAIN_POOLS[0],
+            web_search_options: {
+              search_context_size: 'high',
+              user_location: { country: 'KR' }
+            },
+            messages: [
+              { role: 'system', content: '검색만 수행하고 OK만 답하세요.' },
+              { role: 'user', content: `2026년 최신 한국 기업·유통·소비 트렌드 뉴스 기사: ${q}` }
+            ],
+            max_tokens: 20,
+            temperature: 0.1
+          })
+        }, 18000, '실시간 한국 주요 언론사 검색');
+        if (!res.ok) continue;
+        const data = await res.json();
+        if (usageCallType) {
+          recordClientPerplexityUsage(data?.usage, usageCallType);
+        }
+        return Array.isArray(data?.search_results) ? data.search_results : [];
+      } catch (err) {
+        // 다음 예비 키 시도
+      }
+    }
+    return [];
+  }
+
+  // 선택한 키워드(실시간 트렌드 또는 월별 마케팅 캘린더 주제)에 대해 실제 국내 주요 언론사 보도 원문을 즉시 검색·검증하는 함수
   async function fetchTopicVerifiedRssArticles(keyword = '', company = '') {
     const cleanKw = String(keyword || '').replace(/^\d+월\s*\d+일\s*/, '').trim();
     const cleanComp = String(company || '').trim();
-    const q = cleanComp && !cleanKw.includes(cleanComp)
-      ? `${cleanComp} ${cleanKw} when:30d`
-      : `${cleanKw} when:30d`;
     if (!cleanKw) return [];
+    const q = cleanComp && !cleanKw.includes(cleanComp)
+      ? `${cleanComp} ${cleanKw}`
+      : cleanKw;
     const todayStr = new Date().toISOString().slice(0, 10);
-    const cacheBuster = Math.floor(Date.now() / 60000);
-    const rssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=ko&gl=KR&ceid=KR:ko&_cb=${cacheBuster}`;
-    const apiUrl = `https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(rssUrl)}`;
-    let rawItems = [];
-    try {
-      const res = await fetchWithTimeout(apiUrl, { method: 'GET' }, 5000, '주제별 실시간 언론 보도 RSS');
-      if (res.ok) {
-        const data = await res.json();
-        if (Array.isArray(data?.items) && data.items.length > 0) {
-          rawItems = data.items;
-        }
-      }
-    } catch (e) {}
-    if (rawItems.length === 0) {
-      try {
-        const proxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(rssUrl)}`;
-        const xmlRes = await fetchWithTimeout(proxyUrl, { method: 'GET' }, 5500, '주제별 실시간 뉴스 XML');
-        if (xmlRes.ok) {
-          const xmlText = await xmlRes.text();
-          const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
-          let m;
-          while ((m = itemRegex.exec(xmlText)) !== null && rawItems.length < 15) {
-            const block = m[1];
-            const title = ((block.match(/<title><!\[CDATA\[([\s\S]*?)\]\]><\/title>/i) || block.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || '').trim();
-            const link = ((block.match(/<link>([\s\S]*?)<\/link>/i) || [])[1] || '').trim();
-            const pubDateRaw = ((block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i) || [])[1] || '').trim();
-            const source = ((block.match(/<source[^>]*>([\s\S]*?)<\/source>/i) || [])[1] || '').trim();
-            let pubDate = todayStr;
-            if (pubDateRaw) {
-              const d = new Date(pubDateRaw);
-              if (!Number.isNaN(d.getTime())) pubDate = d.toISOString().slice(0, 10);
-            }
-            if (title && link) rawItems.push({ title, link, pubDate, author: source });
-          }
-        }
-      } catch (e2) {}
-    }
+    const apiKey = getClientPerplexityKey() || getDefaultTeamKey();
+
+    const [srA, srB] = await Promise.all([
+      sonarKoreanPressMicroSearch(q, TRUSTED_KOREAN_PRESS_DOMAIN_POOLS[0], 'month', apiKey, 'draft_search'),
+      sonarKoreanPressMicroSearch(q, TRUSTED_KOREAN_PRESS_DOMAIN_POOLS[1], 'month', apiKey, 'draft_search')
+    ]);
+    const rawItems = [...srA, ...srB];
 
     const verified = [];
     const seenUrls = new Set();
-    for (const it of rawItems) {
-      const link = String(it.link || '').trim();
+    for (const sr of rawItems) {
+      const link = sanitizeArticleUrl(sr?.url || '');
       if (!link || !isRealArticleUrl(link) || seenUrls.has(link)) continue;
-      let rawTitle = String(it.title || '')
-        .replace(/&amp;amp;/gi, '&')
-        .replace(/&amp;?/gi, '&')
-        .replace(/&quot;/gi, '"')
-        .replace(/&#0*39;|&apos;/gi, "'")
-        .replace(/&lt;/gi, '<')
-        .replace(/&gt;/gi, '>')
-        .trim();
-      let source = String(it.author || '').trim();
-      const dashMatch = rawTitle.match(/\s+-\s+([^-]+)$/);
-      if (dashMatch) {
-        if (!source) source = dashMatch[1].trim();
-        rawTitle = rawTitle.replace(/\s+-\s+[^-]+$/, '').trim();
-      }
-      if (/^chosunbiz$/i.test(source)) source = '조선비즈';
-      if (/^zdnet\s*korea$/i.test(source)) source = '지디넷코리아';
+      const source = resolvePressNameFromUrl(link, '');
       if (!source || !TRUSTED_KOREAN_PRESS_REGEX.test(source)) continue;
-      if (!rawTitle || /부고|인사|동정|사망|별세|구속|재판/.test(rawTitle)) continue;
+      const cleanTitle = cleanPressHeadlineText(sr?.title || '');
+      if (!isUsablePressHeadlineText(cleanTitle)) continue;
       seenUrls.add(link);
-      const dateStr = it.pubDate ? String(it.pubDate).slice(0, 10) : todayStr;
+      const dateStr = String(sr?.date || sr?.last_updated || todayStr).slice(0, 10);
       verified.push({
         url: link,
-        title: rawTitle,
+        title: cleanTitle,
         source,
         date: dateStr,
-        snippet: `[${source} · ${dateStr}] ${rawTitle}`
+        snippet: sr?.snippet ? String(sr.snippet).slice(0, 260) : `[${source} · ${dateStr}] ${cleanTitle}`
       });
-      if (verified.length >= 6) break;
+      if (verified.length >= 8) break;
     }
     return verified;
   }
@@ -1421,145 +1499,167 @@ ${verifiedRssArticles.length > 0 ? `[실시간 검증된 국내 언론 보도 �
     }));
   }
 
-  // 브라우저에서 직접 실시간 구글 한국 뉴스 RSS(최근 7일)를 수집해 무중단 백업·보강하는 초고속 엔진 (0.8초 내외 응답, CORS 지원 + XML 프록시 이중 백업 + 새로고침 시 쿼리 순환)
-  async function fetchBrowserLiveRssTrends(existingKeywords = [], refreshCycle = 0) {
+  // ==========================================================================
+  // [실시간 트렌드 새로고침 핵심 엔진]
+  // - 무료 외부 CORS 프록시 장애(503/520/401)나 AI 임의 키워드 생성(URL 불일치)을 완전히 배제하고,
+  // - 국내 주요 언론사 24곳 도메인(TRUSTED_KOREAN_PRESS_DOMAIN_POOLS)을 대상으로 15개 병렬 실시간 검색을 수행하여
+  //   실제 보도된 개별 기사의 [실제 제목 + 실제 원문 URL + 언론사 + 보도일]을 1:1 직결(Article-First)로 구성합니다.
+  // - 새로고침 클릭 시마다 4개 쿼리 세트와 3개 언론사 도메인 풀을 순환하고, 직전/과거 노출 기사(URL 및 핵심 토픽)를 후순위로 밀어
+  //   누를 때마다 항상 새로운 최신 이슈로 즉시 교체됩니다!
+  // ==========================================================================
+  const TREND_STORY_STOP_WORDS = new Set([
+    '출시', '신상', '신제품', '신상품', '신메뉴', '한정판', '한정', '시즌', '겨울', '봄', '여름', '가을', '연말',
+    '크리스마스', '홀리데이', '기획전', '프로모션', '할인', '특가', '세일', '이벤트', '행사',
+    '팝업', '팝업스토어', '오픈런', '오픈', '품절', '완판', '열풍', '화제', '인기', '트렌드',
+    '소비', '검색', '급상승', '단독', '공개', '선봬', '선보여', '개최', '진행', '확대', '맞아',
+    '앞두고', '본격', '공략', '대전', '경쟁', '후끈', '역대', '최대', '올해', '마지막', '유통',
+    '업계', '브랜드', '시장', '고객', '소비자', '매출', '급증', '돌파', '인기몰이', '선런칭'
+  ]);
+
+  function extractTrendStoryCoreTokens(text = '') {
+    return String(text || '')
+      .replace(/[^\w가-힣\s]/g, ' ')
+      .split(/\s+/)
+      .map(w => w.replace(/(은|는|이|가|을|를|에|의|로|으로|에서|서|도|만|과|와)$/, '').trim())
+      .filter(w => w.length >= 2 && !TREND_STORY_STOP_WORDS.has(w) && !/^\d+(?:종|개|명|원|만|억|월|일|년|배|곳|%)?$/.test(w));
+  }
+
+  function isSameTrendNewsStory(tokensA = [], tokensB = []) {
+    if (!tokensA.length || !tokensB.length) return false;
+    let overlap = 0;
+    for (const a of tokensA) {
+      if (tokensB.some(b => b === a || (a.length >= 3 && b.includes(a)) || (b.length >= 3 && a.includes(b)))) {
+        overlap++;
+      }
+    }
+    return overlap >= 2;
+  }
+
+  const LIVE_TREND_TAB_QUERY_ROTATION = {
+    brandPromoTrends: [
+      ['식음료 카페 베이커리 프랜차이즈 겨울 신메뉴 한정판 출시', '뷰티 화장품 스킨케어 브랜드 신제품 홀리데이 에디션 출시', '라면 과자 간편식 음료 유제품 신제품 한정판 출시'],
+      ['스타벅스 투썸 메가커피 이디야 할리스 파스쿠찌 폴바셋 신메뉴 출시', '농심 오뚜기 오리온 롯데웰푸드 삼양식품 크라운제과 신제품 출시', '아모레퍼시픽 LG생활건강 에이피알 토리든 구달 화장품 신제품 출시'],
+      ['파리바게뜨 뚜레쥬르 배스킨라빈스 던킨 성심당 신메뉴 케이크 출시', '매일유업 빙그레 풀무원 CJ제일제당 동원 동서식품 하림 신제품 출시', '삼성전자 LG전자 다이슨 코웨이 쿠쿠 생활가전 신제품 출시'],
+      ['맘스터치 맥도날드 롯데리아 버거킹 bhc bbq 교촌 신메뉴 출시', '롯데칠성 하이트진로 오비맥주 편의점 하이볼 주류 음료 신제품 출시', '무신사 올리브영 컬리 단독 뷰티 패션 브랜드 신상품 론칭']
+    ],
+    portalRetailTrends: [
+      ['편의점 CU GS25 세븐일레븐 이마트24 단독 신상품 디저트 출시', '롯데백화점 신세계백화점 현대백화점 더현대 팝업 할인 기획전', '이마트 롯데마트 홈플러스 트레이더스 반값 할인 특가 행사'],
+      ['다이소 올리브영 무신사 컬리 W컨셉 29CM 단독 기획전 특가 세일', '쿠팡 SSG닷컴 네이버쇼핑 11번가 G마켓 연말 특가 프로모션', '편의점 가성비 도시락 간편식 베이커리 콜라보 단독 출시'],
+      ['백화점 프리미엄 아울렛 겨울 정기세일 리뉴얼 매장 오픈 화제', '대형마트 한우 딸기 대방어 겨울 먹거리 주말 반값 할인 대전', '올영세일 무진장 뷰티페스타 푸드페스타 유통가 연말 세일'],
+      ['편의점 주류 와인 위스키 케이크 사전예약 픽업 서비스 인기', '다이소 가성비 뷰티 방한용품 크리스마스 소품 신상 출시 화제', '컬리 오아시스 새벽배송 홈파티 밀키트 연말 기획전 할인']
+    ],
+    shortFormTrends: [
+      ['성수동 잠실 홍대 더현대 팝업스토어 오픈런 대기 행렬 화제', '편의점 디저트 베이커리 케이크 출시 직후 품절 완판 대란', '캐릭터 콜라보 한정판 굿즈 키링 인형 품절 오픈런 인기'],
+      ['SNS 유튜브 쇼츠 릴스 입소문 품절 대란 디저트 간식 화제', '백화점 플래그십 스토어 체험형 팝업 방문객 인파 돌파', '다이소 편의점 품절템 가성비 화장품 재입고 완판 열풍'],
+      ['크리스마스 마켓 트리 포토존 인증샷 명소 예약 오픈런 화제', '이색 콜라보 신제품 출시 초반 완판 판매량 돌파 흥행', '베이글 소금빵 말차 케이크 초콜릿 디저트 오픈런 맛집 열풍'],
+      ['산리오 피너츠 카카오프렌즈 스누피 짱구 한정판 굿즈 완판', '무신사 올리브영 오프라인 매장 외국인 2030 오픈런 매출 돌파', '한정 수량 사전예약 조기 완판 품절 대란 식음료 굿즈']
+    ],
+    newsletterTrends: [
+      ['MZ세대 2030 소비 트렌드 디저트 뷰티 패션 열풍 분석', '성수동 한남동 명동 북촌 플래그십 스토어 편집숍 트렌드', '웰니스 저속노화 저당 단백질 수면 케어 라이프스타일 트렌드'],
+      ['잘파세대 2030 가성비 듀프 실속 소비 소용량 체험팩 트렌드', '인디 K뷰티 더마코스메틱 외국인 쇼핑 성지 트렌드 분석', '연말 홈파티 와인 하이볼 디저트 페어링 미식 트렌드'],
+      ['텍스트힙 독서 굿즈 문구 다이어리 꾸미기 취향 소비 열풍', '2030 겨울 패션 패딩 머플러 부츠 방한 스타일링 트렌드', '향수 니치퍼퓸 핸드크림 바디케어 스몰럭셔리 선물 트렌드'],
+      ['러닝 아웃도어 고프코어 스포츠웨어 2030 라이프스타일 열풍', '전통 간식 약과 떡 한과 K디저트 현대적 재해석 열풍', '커스터마이징 백꾸 키링 가방 꾸미기 2030 개성 소비 트렌드']
+    ],
+    googleTrends: [
+      ['크리스마스 케이크 사전예약 할인 일정 베이커리 카페 호텔', '올리브영 세일 다이소 신상 무신사 할인 겨울 특가 급상승', '이마트 롯데마트 홈플러스 주말 반값 특가 고래잇 세일'],
+      ['겨울 제철 먹거리 딸기 대방어 호빵 붕어빵 디저트 매출 급증', '어드벤트 캘린더 연말 선물 홀리데이 에디션 한정판 추천', '블랙프라이데이 연말 결산 세일 백화점 이커머스 할인 일정'],
+      ['겨울 방한용품 온열가전 발열내의 패딩 판매량 급증 화제', '크리스마스 마켓 백화점 트리 점등 예약 명소 나들이 화제', '연말 홈파티 스테이크 케이크 와인 밀키트 사전예약 특가'],
+      ['편의점 백화점 연말 단독 굿즈 다이어리 플래너 프리퀀시 화제', '수능 끝 연말 뷰티 패션 가전 프로모션 할인 혜택 총정리', '호텔 뷔페 딸기 애프터눈티 연말 예약 오픈 화제']
+    ]
+  };
+
+  async function fetchClientPerplexityTrends(apiKey, existingKeywords = [], refreshCycle = 0, seenUrlsInput = []) {
     const todayStr = new Date().toISOString().slice(0, 10);
     const flatExisting = Array.isArray(existingKeywords)
       ? existingKeywords
       : Object.values(existingKeywords || {}).flat();
-    const excludeSet = new Set(flatExisting.map(k => String(k || '').replace(/\s+/g, '').toLowerCase()).filter(Boolean));
-
-    const queryPools = {
-      brandPromoTrends: [
-        '(스타벅스 OR 투썸 OR 롯데웰푸드 OR 농심 OR 오뚜기 OR CU OR GS25 OR 올리브영 OR 아모레 OR 무신사 OR 삼성전자 OR LG전자) (신제품 OR 신메뉴 OR 한정판 OR 출시) when:7d',
-        '(파리바게뜨 OR 뚜레쥬르 OR 배스킨라빈스 OR 맥도날드 OR 롯데리아 OR 세븐일레븐 OR 하이트진로 OR 오리온 OR CJ제일제당 OR 컬리) (신제품 OR 신메뉴 OR 한정판 OR 콜라보 OR 출시) when:7d',
-        '(이디야 OR 메가커피 OR 컴포즈 OR 할리스 OR 매일유업 OR 빙그레 OR 삼양식품 OR 풀무원 OR 동원 OR 하림 OR 신세계) (신제품 OR 신상 OR 홀리데이 OR 겨울 OR 출시) when:7d'
-      ],
-      portalRetailTrends: [
-        '(다이소 OR 편의점 OR 올리브영 OR 백화점 OR 무신사 OR 컬리 OR 이마트) (출시 OR 신상 OR 단독 OR 5000원 OR 반값 OR 기획전) when:7d',
-        '(롯데백화점 OR 신세계백화점 OR 더현대 OR 홈플러스 OR 트레이더스 OR 쿠팡 OR 29CM OR W컨셉) (팝업 OR 단독 OR 할인 OR 특가 OR 오픈런) when:7d',
-        '(편의점 OR 다이소 OR 올리브영 OR 대형마트 OR 백화점) (품절 OR 완판 OR 가성비 OR 겨울 OR 크리스마스 OR 사전예약) when:7d'
-      ],
-      shortFormTrends: [
-        '(오픈런 OR 품절 OR 팝업스토어 OR 숏폼 OR 쇼츠 OR 굿즈 OR 콜라보) (다이소 OR 올리브영 OR 편의점 OR 성수 OR 디저트 OR 뷰티) when:7d',
-        '(완판 OR 대란 OR 인기 OR 열풍 OR 릴스 OR 틱톡) (디저트 OR 베이커리 OR 화장품 OR 팝업 OR 한정판 OR 캐릭터) when:7d',
-        '(성수동 OR 홍대 OR 더현대 OR 잠실) (팝업스토어 OR 오픈런 OR 플래그십 OR 굿즈 OR 콜라보 OR 체험) when:7d'
-      ],
-      newsletterTrends: [
-        '(2030 OR MZ세대 OR 열풍 OR 오픈런) (뷰티 OR 패션 OR 디저트 OR 팝업스토어 OR 소비) when:7d',
-        '(MZ OR 2030 OR 잘파세대 OR 외국인) (올리브영 OR 성수 OR K뷰티 OR K패션 OR 러닝 OR 가성비) when:7d',
-        '(트렌드 OR 열풍 OR 인기 OR 품절) (그릭요거트 OR 말차 OR 두바이 OR 베이글 OR 케이크 OR 향수 OR 더마) when:7d'
-      ],
-      googleTrends: [
-        '(할인 OR 특가 OR 사전예약 OR 페스타 OR 팝업 OR 신제품) (백화점 OR 대형마트 OR 편의점 OR 뷰티 OR 가전) when:7d',
-        '(블랙프라이데이 OR 크리스마스 OR 홀리데이 OR 연말 OR 겨울) (케이크 OR 세일 OR 프로모션 OR 한정판 OR 선물) when:7d',
-        '(품절 OR 완판 OR 오픈런 OR 1위 OR 역대급) (올리브영 OR 다이소 OR 무신사 OR 스타벅스 OR 편의점 OR 마트) when:7d'
-      ]
-    };
+    const excludeKwSet = new Set(flatExisting.map(k => String(k || '').replace(/\s+/g, '').toLowerCase()).filter(Boolean));
+    const prevStoryTokensList = flatExisting
+      .slice(0, 80)
+      .map(k => extractTrendStoryCoreTokens(k))
+      .filter(arr => arr.length >= 2);
+    const seenUrlsSet = new Set(
+      (Array.isArray(seenUrlsInput) ? seenUrlsInput : Array.from(seenUrlsInput || []))
+        .map(u => sanitizeArticleUrl(u))
+        .filter(Boolean)
+    );
 
     const cycleIdx = Math.abs(Number(refreshCycle) || 0);
+    const tabKeys = Object.keys(LIVE_TREND_TAB_QUERY_ROTATION);
 
-    function parseXmlRssItems(xmlText = '') {
-      const out = [];
-      const itemRegex = /<item>([\s\S]*?)<\/item>/gi;
-      let m;
-      while ((m = itemRegex.exec(xmlText)) !== null && out.length < 25) {
-        const block = m[1];
-        const title = ((block.match(/<title><!\[CDATA\[([\s\S]*?)\]\]><\/title>/i) || block.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || '').trim();
-        const link = ((block.match(/<link>([\s\S]*?)<\/link>/i) || [])[1] || '').trim();
-        const pubDateRaw = ((block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i) || [])[1] || '').trim();
-        const source = ((block.match(/<source[^>]*>([\s\S]*?)<\/source>/i) || [])[1] || '').trim();
-        let pubDate = '';
-        if (pubDateRaw) {
-          const d = new Date(pubDateRaw);
-          if (!Number.isNaN(d.getTime())) pubDate = d.toISOString().slice(0, 10);
-        }
-        if (title) out.push({ title, link, pubDate, author: source });
+    const tabSettled = await Promise.allSettled(
+      tabKeys.map(async (tabKey, tIdx) => {
+        const sets = LIVE_TREND_TAB_QUERY_ROTATION[tabKey];
+        const queries = sets[cycleIdx % sets.length];
+        const results = await Promise.all(
+          queries.map((q, qIdx) => {
+            const domPool = TRUSTED_KOREAN_PRESS_DOMAIN_POOLS[(cycleIdx + tIdx + qIdx) % TRUSTED_KOREAN_PRESS_DOMAIN_POOLS.length];
+            return sonarKoreanPressMicroSearch(q, domPool, 'week', apiKey, 'trend_part');
+          })
+        );
+        return { tabKey, rawResults: results.flat() };
+      })
+    );
+
+    const rawByTab = {};
+    let totalRawCount = 0;
+    tabSettled.forEach(st => {
+      if (st.status === 'fulfilled' && st.value) {
+        rawByTab[st.value.tabKey] = st.value.rawResults || [];
+        totalRawCount += (st.value.rawResults || []).length;
       }
-      return out;
+    });
+
+    if (totalRawCount > 0) {
+      const curStats = getClientUsageStats();
+      curStats.totalCalls = (curStats.totalCalls || 0) + 1;
+      curStats.trendCalls = (curStats.trendCalls || 0) + 1;
+      curStats.lastCalledAt = formatKstDateTime(new Date());
+      saveClientUsageStats(curStats);
     }
 
-    async function fetchRawRssItems(q) {
-      // rss2json 서버 캐시 고착을 방지하기 위해 분 단위·회차별 캐시 버스터 파라미터 추가
-      const cacheBuster = `${Math.floor(Date.now() / 60000)}_${cycleIdx}`;
-      const rssUrl = `https://news.google.com/rss/search?q=${encodeURIComponent(q)}&hl=ko&gl=KR&ceid=KR:ko&_cb=${cacheBuster}`;
-      const apiUrl = `https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(rssUrl)}`;
-      try {
-        const res = await fetchWithTimeout(apiUrl, { method: 'GET' }, 6000, '실시간 뉴스 RSS');
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data?.items) && data.items.length > 0) {
-            return data.items;
-          }
-        }
-      } catch (e) {}
-      // 2차 백업: allorigins XML 프록시 (최대 25개 기사 확보)
-      try {
-        const proxyUrl = `https://api.allorigins.win/raw?url=${encodeURIComponent(rssUrl)}`;
-        const xmlRes = await fetchWithTimeout(proxyUrl, { method: 'GET' }, 6500, '실시간 뉴스 XML 백업 1');
-        if (xmlRes.ok) {
-          const xmlText = await xmlRes.text();
-          const parsed = parseXmlRssItems(xmlText);
-          if (parsed.length > 0) return parsed;
-        }
-      } catch (e2) {}
-      // 3차 백업: corsproxy XML 프록시
-      try {
-        const proxyUrl2 = `https://corsproxy.io/?url=${encodeURIComponent(rssUrl)}`;
-        const xmlRes2 = await fetchWithTimeout(proxyUrl2, { method: 'GET' }, 6500, '실시간 뉴스 XML 백업 2');
-        if (xmlRes2.ok) {
-          const xmlText2 = await xmlRes2.text();
-          const parsed2 = parseXmlRssItems(xmlText2);
-          if (parsed2.length > 0) return parsed2;
-        }
-      } catch (e3) {}
-      return [];
-    }
+    const globalUsedUrls = new Set();
+    const globalStoryTokens = [];
+    const sanitizeTabMap = {
+      brandPromoTrends: 'brandpromo',
+      portalRetailTrends: 'portal',
+      shortFormTrends: 'shortform',
+      newsletterTrends: 'newsletter',
+      googleTrends: 'google'
+    };
 
-    async function fetchCategoryRss(pool, tabKey, delayMs = 0) {
-      if (delayMs > 0) {
-        await new Promise(r => setTimeout(r, delayMs));
-      }
-      const primaryQ = pool[cycleIdx % pool.length];
-      const secondaryQ = pool[(cycleIdx + 1) % pool.length];
-      const [itemsA, itemsB] = await Promise.all([
-        fetchRawRssItems(primaryQ),
-        secondaryQ !== primaryQ ? fetchRawRssItems(secondaryQ) : Promise.resolve([])
-      ]);
-      const items = [...itemsA, ...itemsB];
-      if (items.length === 0) return [];
+    const out = {};
+    for (const tabKey of tabKeys) {
+      const rawResults = rawByTab[tabKey] || [];
+      const shortTab = sanitizeTabMap[tabKey] || tabKey;
+      const candidates = [];
 
-      const mapped = [];
-      for (const it of items) {
-        if (!it.link || !isRealArticleUrl(it.link)) continue;
-        let rawTitle = String(it.title || '')
-          .replace(/&amp;amp;/gi, '&')
-          .replace(/&amp;?/gi, '&')
-          .replace(/&quot;/gi, '"')
-          .replace(/&#0*39;|&apos;/gi, "'")
-          .replace(/&lt;/gi, '<')
-          .replace(/&gt;/gi, '>')
-          .trim();
-        let source = String(it.author || '').trim();
-        const dashMatch = rawTitle.match(/\s+-\s+([^-]+)$/);
-        if (dashMatch) {
-          if (!source) source = dashMatch[1].trim();
-          rawTitle = rawTitle.replace(/\s+-\s+[^-]+$/, '').trim();
-        }
-        if (/^chosunbiz$/i.test(source)) source = '조선비즈';
-        if (/^zdnet\s*korea$/i.test(source)) source = '지디넷코리아';
-        // 공신력 있는 국내 주요 언론사 보도만 허용 (개인 블로그·출처 불명 사이트 원천 차단)
+      for (const sr of rawResults) {
+        const url = sanitizeArticleUrl(sr?.url || '');
+        if (!url || !isRealArticleUrl(url) || globalUsedUrls.has(url)) continue;
+        const source = resolvePressNameFromUrl(url, '');
         if (!source || !TRUSTED_KOREAN_PRESS_REGEX.test(source)) continue;
-        if (!rawTitle || /부고|인사|동정|주가|코스피|사망|별세|사고|구속|재판|영업이익|적자|유출|해킹|배상|소송/.test(rawTitle)) continue;
-        if (isUnusableGossipOrBlindItem && isUnusableGossipOrBlindItem(rawTitle, '', tabKey)) continue;
-        const kw = cleanTrendTopicKeyword ? cleanTrendTopicKeyword(rawTitle) : rawTitle;
-        if (!kw) continue;
-        const pubDateShort = it.pubDate ? String(it.pubDate).slice(0, 10) : todayStr;
-        const comp = extractBrandFromTopic ? extractBrandFromTopic(`${kw} ${rawTitle}`) : '';
+        const cleanTitle = cleanPressHeadlineText(sr?.title || '');
+        if (!isUsablePressHeadlineText(cleanTitle)) continue;
+        if (isUnusableGossipOrBlindItem && isUnusableGossipOrBlindItem(cleanTitle, '', shortTab)) continue;
+        const kw = cleanTrendTopicKeyword ? cleanTrendTopicKeyword(cleanTitle) : cleanTitle;
+        if (!kw || kw.length < 5) continue;
+        if (/(?:['‘"“]?이곳['’"”]?|뭐가\s*들었길래|뭐길래|^크리스마스\s*전부터)/.test(kw)) continue;
+
+        const pubDateShort = String(sr?.date || sr?.last_updated || todayStr).slice(0, 10);
+        const comp = extractBrandFromTopic ? extractBrandFromTopic(`${kw} ${cleanTitle}`) : '';
         const desc = paraphraseNewsToMkFact
-          ? paraphraseNewsToMkFact(rawTitle, kw, source).paraphrasedSentence
-          : `${source} 보도에 따르면 "${rawTitle}" 소식이 전해지며 소비자 관심을 모으고 있습니다.`;
-        mapped.push({
+          ? paraphraseNewsToMkFact(cleanTitle, kw, source).paraphrasedSentence
+          : `${source} 보도에 따르면 "${cleanTitle}" 소식이 전해지며 소비자와 업계의 관심을 모으고 있습니다.`;
+
+        const storyTokens = extractTrendStoryCoreTokens(kw);
+        const normKw = kw.replace(/\s+/g, '').toLowerCase();
+        const wasPreviouslySeen =
+          seenUrlsSet.has(url) ||
+          excludeKwSet.has(normKw) ||
+          prevStoryTokensList.some(prev => isSameTrendNewsStory(storyTokens, prev));
+
+        candidates.push({
           keyword: kw,
           company: comp,
           source,
@@ -1572,211 +1672,31 @@ ${verifiedRssArticles.length > 0 ? `[실시간 검증된 국내 언론 보도 �
               : `${source} · ${pubDateShort}`,
           ...(tabKey === 'newsletterTrends' ? { category: `${source} · ${pubDateShort}` } : {}),
           desc,
-          url: it.link
+          url,
+          _storyTokens: storyTokens,
+          _wasSeen: wasPreviouslySeen
         });
       }
 
-      const sanitized = sanitizeAndFilterTrendList ? sanitizeAndFilterTrendList(mapped, tabKey) : mapped;
-      // 이전 화면에 이미 노출됐던 키워드는 뒤로 밀고, 새로운 키워드를 최우선 배치
-      const unseen = [];
-      const seen = [];
-      for (const item of sanitized) {
-        const nk = String(item.keyword || '').replace(/\s+/g, '').toLowerCase();
-        if (excludeSet.has(nk)) seen.push(item);
-        else unseen.push(item);
-      }
-      return [...unseen, ...seen].map((item, idx) => ({ ...item, rank: idx + 1 }));
-    }
-
-    const keys = Object.keys(queryPools);
-    const results = await Promise.all(keys.map((k, idx) => fetchCategoryRss(queryPools[k], k, idx * 180)));
-    const out = {};
-    keys.forEach((k, idx) => {
-      out[k] = results[idx] || [];
-    });
-    return out;
-  }
-
-  async function fetchClientPerplexityTrends(apiKey, existingKeywords = [], refreshCycle = 0) {
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const byTab = (!Array.isArray(existingKeywords) && existingKeywords && typeof existingKeywords === 'object')
-      ? existingKeywords
-      : null;
-    const flatExisting = Array.isArray(existingKeywords)
-      ? existingKeywords
-      : Object.values(existingKeywords || {}).flat();
-    const excludeSet = new Set(flatExisting.map(k => String(k || '').replace(/\s+/g, '').toLowerCase()).filter(Boolean));
-
-    const excludeListA = byTab
-      ? [...(byTab.brandPromoTrends || []), ...(byTab.portalRetailTrends || [])]
-      : flatExisting.slice(0, 20);
-    const excludeListB = byTab
-      ? [...(byTab.shortFormTrends || []), ...(byTab.newsletterTrends || []), ...(byTab.googleTrends || [])]
-      : flatExisting.slice(0, 30);
-
-    const cycleAngles = [
-      '오늘과 최근 48시간 이내 가장 화제가 된 신상 출시·품절·오픈런 이슈를 최우선 발굴하세요.',
-      '직전 목록과 겹치지 않는 새로운 식음료·편의점·카페·베이커리·뷰티·패션·백화점·대형마트·가전 브랜드의 최신 보도를 발굴하세요.',
-      '연말·겨울 시즌 한정판, 크리스마스·홀리데이 사전예약, 가성비 특가, 성수·홍대·더현대 팝업스토어 최신 화제를 중심으로 발굴하세요.',
-      '인디 K뷰티·다이소 신상·편의점 콜라보·대형마트 반값 할인·2030 라이프스타일 소비 트렌드 최신 보도를 발굴하세요.'
-    ];
-    const angleHint = cycleAngles[Math.abs(Number(refreshCycle) || 0) % cycleAngles.length];
-
-    const commonSys = `당신은 매일경제 디지털뉴스룸(MK Pick) 실시간 트렌드 및 팩트체크 데스크입니다.
-철칙:
-1. [팩트 검증 및 가십/낚시 원천 배제] 오늘(${todayStr}) 기준으로 최근 7일 이내 실제 기업·브랜드가 정식 출시·발표하고 국내 주요 언론사에 보도된 **100% 팩트 검증된 실제 상품·서비스·소비 트렌드**만 선정하세요!
-   - 절대 포함 금지: 연예인 개인 일상·다이어트·열애 가십, 단순 주가 급등락·환율·정치·군사·사건사고·개인정보 유출 뉴스, 해외 마이너 스포츠 경기, 의학/질병 공포 기사, 블라인드 낚시 제목("이 캐릭터", "다이소 갔더니 품절입니다", "이런 신발").
-2. [명사형 핵심 키워드 작성 원칙 — 서술형 문장 절대 금지!]
-   - 모든 탭의 \`keyword\`는 절대로 "~늘었다", "~뛰었다", "~품절입니다", "~뭐길래" 같은 서술형 문장 조각이나 끝에 기계적인 "검색 급상승"만 붙인 단어로 쓰지 말고, 반드시 **\`[브랜드/채널명 + 구체적인 상품·품목명 + 핵심 현상/신상/할인]\` 명사구(3~6어절)**로 작성하세요!
-3. [브랜드 편중 절대 금지!] 한 탭 안에서 동일한 브랜드를 반복해서 넣지 말고 10개 모두 서로 다른 브랜드·이슈로 구성하세요.
-4. 설명(desc) 안에 큰따옴표(")를 넣지 말고 작은따옴표(')만 사용하세요.
-5. 마크다운이나 인사말 없이 순수 JSON 객체만 출력하세요.
-6. [탐색 중점] ${angleHint}`;
-
-    const excludeHintA = excludeListA.length > 0
-      ? `\n[중복 배제 필수] 직전 화면에 이미 노출된 다음 키워드들은 절대 다시 출력하지 말고 완전히 새로운 다른 브랜드·신제품 이슈 10개로 교체하세요: ${excludeListA.slice(0, 22).join(', ')}`
-      : '';
-    const excludeHintB = excludeListB.length > 0
-      ? `\n[중복 배제 필수] 직전 화면에 이미 노출된 다음 키워드들은 절대 다시 출력하지 말고 완전히 새로운 다른 브랜드·트렌드 이슈 10개로 교체하세요: ${excludeListB.slice(0, 30).join(', ')}`
-      : '';
-
-    const usrGroupA = `기준일: ${todayStr} (최근 7일 이내 최신 한국 뉴스 기준 · 새로고침 회차 #${(Number(refreshCycle) || 0) + 1})
-이번 주 대한민국에서 새로 보도된 [1] brandPromoTrends(식음료·외식·뷰티·가전 브랜드의 신제품·한정판 출시 뉴스 10개)와 [2] portalRetailTrends(백화점·대형마트·편의점·다이소·올리브영·이커머스 유통 채널의 단독 기획전·오프라인 매장·할인 화제 10개)를 각각 10개씩 JSON으로 작성하세요.
-- [탭 간 중복 절대 금지!] brandPromoTrends 10개와 portalRetailTrends 10개에 동일한 브랜드나 동일한 상품을 중복해서 넣지 마세요 (총 20개 모두 서로 다른 브랜드·이슈 필수!).${excludeHintA}
-- 반드시 필드명을 keyword, company, source, desc 4개로 정확히 맞춰 작성하세요:
-{
-  "brandPromoTrends": [
-    {"keyword": "브랜드명 + 구체적 신제품/프로모션 명사구", "company": "브랜드명", "source": "언론사명", "desc": "출시 신제품 특징 및 혜택 팩트 1문장 (~합니다 체)"}
-  ],
-  "portalRetailTrends": [
-    {"keyword": "유통채널/브랜드 + 신상/기획전 명사구", "company": "유통사/브랜드명", "source": "언론사명", "desc": "유통 신상·매장·할인 팩트 1문장 (~합니다 체)"}
-  ]
-}`;
-
-    const usrGroupB = `기준일: ${todayStr} (최근 7일 이내 최신 한국 뉴스 기준 · 새로고침 회차 #${(Number(refreshCycle) || 0) + 1})
-이번 주 대한민국에서 새로 보도된 [1] shortFormTrends(유튜브 쇼츠·릴스·SNS 바이럴·오픈런·품절 대란 화제 10개), [2] newsletterTrends(MZ·2030 세대 라이프스타일·성수/홍대 팝업·패션·뷰티·디저트 트렌드 키워드 10개), [3] googleTrends(국내 백화점·마트·편의점·외식·시즌 이벤트·사전예약·특가 중 검색량이 급상승한 이슈 10개)를 각각 10개씩 JSON으로 작성하세요.
-- [탭 간 중복 절대 금지!] shortFormTrends, newsletterTrends, googleTrends 3개 배열 간에 동일한 브랜드나 동일한 상품을 절대 중복해서 넣지 마세요 (총 30개 모두 서로 다른 고유 이슈 필수! 일본 편의점 등 해외 현지 단신 제외!).${excludeHintB}
-- 반드시 필드명을 keyword, company, source, desc 4개로 정확히 맞춰 작성하세요:
-{
-  "shortFormTrends": [
-    {"keyword": "브랜드+구체적품목+숏폼/품절/오픈런 명사구", "company": "브랜드명", "source": "언론사명", "desc": "이번 주 화제 이유와 수치 1문장 (~합니다 체)"}
-  ],
-  "newsletterTrends": [
-    {"keyword": "MZ 소비문화·패션·팝업·디저트 명사구", "company": "브랜드명", "source": "언론사명", "desc": "2030 소비 트렌드 팩트 1문장 (~합니다 체)"}
-  ],
-  "googleTrends": [
-    {"keyword": "브랜드/품목 + 할인·사전예약·신상 급상승 명사구", "company": "관련 기업/기관명", "source": "언론사명", "desc": "소비자 검색 급상승 배경 팩트 1문장 (~합니다 체)"}
-  ]
-}`;
-
-    // Perplexity AI 2분할 호출과 실시간 구글 뉴스 RSS 수집을 동시에 실행 (어느 한쪽이 지연/실패해도 절대 전체 오류가 나지 않음!)
-    const [settledA, settledB, settledRss] = await Promise.allSettled([
-      callPerplexityDirectFromBrowser(apiKey, commonSys, usrGroupA, 'week', 'trend_part', 4500),
-      callPerplexityDirectFromBrowser(apiKey, commonSys, usrGroupB, 'week', 'trend_part', 5000),
-      fetchBrowserLiveRssTrends(flatExisting, refreshCycle)
-    ]);
-
-    const resA = settledA.status === 'fulfilled' ? settledA.value : null;
-    const resB = settledB.status === 'fulfilled' ? settledB.value : null;
-    const rssTrends = settledRss.status === 'fulfilled' ? settledRss.value : {};
-
-    if (resA || resB) {
-      const curStats = getClientUsageStats();
-      curStats.totalCalls = (curStats.totalCalls || 0) + 1;
-      curStats.trendCalls = (curStats.trendCalls || 0) + 1;
-      curStats.lastCalledAt = formatKstDateTime(new Date());
-      saveClientUsageStats(curStats);
-    }
-
-    const combinedSearchResults = [
-      ...(resA?.searchResults || []),
-      ...(resB?.searchResults || [])
-    ];
-    const usedUrls = new Set();
-    const globalSeenKeywords = new Set();
-    const globalSeenTopicSigs = new Set();
-    function getCrossTabTopicSignature(item) {
-      const kw = String(item?.keyword || '').trim();
-      const firstWord = (kw.split(/[\s·,]+/)[0] || '').trim();
-      const comp = String(item?.company || (extractBrandFromTopic ? extractBrandFromTopic(kw) : '') || firstWord).split(',')[0].trim();
-      const stopWords = new Set(['출시', '신상', '신제품', '신메뉴', '한정판', '한정', '시즌', '겨울', '연말', '크리스마스', '홀리데이', '기획전', '프로모션', '할인', '특가', '이벤트', '팝업', '팝업스토어', '오픈런', '품절', '완판', '열풍', '화제', '인기', '트렌드', '소비', '검색', '급상승', '단독', '공개']);
-      const coreTokens = kw
-        .replace(/[^\w가-힣\s]/g, ' ')
-        .split(/\s+/)
-        .filter(w => w.length >= 2 && !stopWords.has(w) && w !== comp);
-      if (comp) {
-        return `BRAND:${comp}`.toLowerCase();
-      }
-      return coreTokens.slice(0, 2).join(':').toLowerCase();
-    }
-
-    function enrichTrendArr(pplxArr = [], rssArr = [], tabKey = '') {
-      const list = Array.isArray(pplxArr) ? pplxArr : [];
-      const mapped = list.map(item => {
-        if (!item || typeof item !== 'object') return null;
-        const rawKw = String(item.keyword || item.title || item.name || item.topic || '').trim();
-        const rawComp = String(item.company || item.brand || '').trim();
-        const rawDesc = String(item.desc || item.details || item.description || item.summary || '').trim();
-        const rawSrc = String(item.source || item.pressName || '').replace(/\[\d+\]/g, '').trim();
-        if (!rawKw && !rawDesc) return null;
-        const matchedSr = matchBestSearchResult({ sourceTitle: rawKw, fact: rawDesc }, combinedSearchResults, usedUrls);
-        const directUrl = (isRealArticleUrl(item.url) && !usedUrls.has(item.url.trim()))
-          ? item.url.trim()
-          : (matchedSr?.url || '');
-        // 1:1로 정확히 매칭되는 실제 기사 원문 URL이 없거나 블로그/비공식 사이트이면 할루시네이션·오연결 방지를 위해 제외!
-        if (!directUrl || !isRealArticleUrl(directUrl)) return null;
-        const verifiedPressName = resolvePressNameFromUrl(directUrl, rawSrc);
-        if (!verifiedPressName) return null;
-        const actualHeadline = String(matchedSr?.title || '').replace(/\s+-\s+[^-]+$/, '').trim();
-        const verifiedKw = (actualHeadline && cleanTrendTopicKeyword)
-          ? cleanTrendTopicKeyword(actualHeadline)
-          : rawKw;
-        const verifiedDesc = (actualHeadline && paraphraseNewsToMkFact)
-          ? paraphraseNewsToMkFact(actualHeadline, verifiedKw, verifiedPressName).paraphrasedSentence
-          : rawDesc;
-        usedUrls.add(directUrl);
-        return {
-          ...item,
-          keyword: verifiedKw || rawKw,
-          company: rawComp || (extractBrandFromTopic ? extractBrandFromTopic(verifiedKw) : ''),
-          desc: verifiedDesc || rawDesc,
-          source: verifiedPressName,
-          pubDateShort: item.pubDateShort || matchedSr?.date || todayStr,
-          verifiedPress: true,
-          badge: tabKey === 'shortform' ? `✓ 언론 보도 확인 · ${verifiedPressName}` : tabKey === 'google' ? `실시간 급상승 · ${verifiedPressName}` : `${verifiedPressName} · ${todayStr}`,
-          ...(tabKey === 'newsletter' ? { category: `${verifiedPressName} · ${todayStr}` } : {}),
-          url: directUrl
-        };
-      }).filter(Boolean);
-
-      // 100% 실제 원문 링크가 검증된 공식 뉴스 RSS 기사와 검증 통과한 Perplexity 기사를 병합
-      const validRss = (Array.isArray(rssArr) ? rssArr : []).filter(r => r && r.url && isRealArticleUrl(r.url) && !usedUrls.has(r.url));
-      const merged = [...validRss, ...mapped];
-      const sanitized = sanitizeAndFilterTrendList ? sanitizeAndFilterTrendList(merged, tabKey) : merged;
+      const sanitized = sanitizeAndFilterTrendList ? sanitizeAndFilterTrendList(candidates, shortTab) : candidates;
       const unseen = [];
       const seen = [];
       for (const it of sanitized) {
-        const nk = String(it?.keyword || '').replace(/\s+/g, '').toLowerCase();
-        const sig = getCrossTabTopicSignature(it);
-        if (!nk || globalSeenKeywords.has(nk)) continue;
-        if (sig && globalSeenTopicSigs.has(sig)) continue;
-        if (!it.url || !isRealArticleUrl(it.url)) continue;
-        usedUrls.add(it.url);
-        globalSeenKeywords.add(nk);
-        if (sig) globalSeenTopicSigs.add(sig);
-        if (excludeSet.has(nk)) seen.push(it);
+        if (globalUsedUrls.has(it.url)) continue;
+        if (globalStoryTokens.some(existing => isSameTrendNewsStory(it._storyTokens || [], existing))) continue;
+        if (it._wasSeen) seen.push(it);
         else unseen.push(it);
       }
-      return [...unseen, ...seen].map((it, idx) => ({ ...it, rank: idx + 1 }));
+
+      out[tabKey] = [...unseen, ...seen].slice(0, 10).map((it, idx) => {
+        globalUsedUrls.add(it.url);
+        if (it._storyTokens?.length) globalStoryTokens.push(it._storyTokens);
+        const { _storyTokens, _wasSeen, ...cleanItem } = it;
+        return { ...cleanItem, rank: idx + 1 };
+      });
     }
 
-    return {
-      brandPromoTrends: enrichTrendArr(resA?.parsed?.brandPromoTrends, rssTrends.brandPromoTrends, 'brandpromo'),
-      portalRetailTrends: enrichTrendArr(resA?.parsed?.portalRetailTrends, rssTrends.portalRetailTrends, 'portal'),
-      shortFormTrends: enrichTrendArr(resB?.parsed?.shortFormTrends, rssTrends.shortFormTrends, 'shortform'),
-      newsletterTrends: enrichTrendArr(resB?.parsed?.newsletterTrends, rssTrends.newsletterTrends, 'newsletter'),
-      googleTrends: enrichTrendArr(resB?.parsed?.googleTrends, rssTrends.googleTrends, 'google')
-    };
+    return out;
   }
 
   async function buildClientPerplexityEnhancedScenario({ apiKey, keyword: rawKeyword, company: rawCompany, subKeywords = '', direction = '', url, rawText, typeId, baseScenario, abortSignal = null }) {
@@ -4524,9 +4444,12 @@ ${JSON.stringify(currentArticlePayload, null, 2)}
 
     // 수동 새로고침 방식 보장: 사이트 접속이나 브라우저 전체 새로고침(F5) 시에는 절대 자동으로 AI 수집을 돌리지 않고,
     // 오직 사용자가 [🔄 실시간 트렌드 새로고침] 버튼을 직접 클릭했을 때(forceRefresh === true)만 실시간 수집을 실행합니다!
+    const persistedHist = loadTrendRefreshHistory();
     let isLiveRefresh = Boolean(forceRefresh);
     if (isLiveRefresh) {
-      state.trendRefreshCycle = (state.trendRefreshCycle || 0) + 1;
+      state.trendRefreshCycle = Math.max(Number(state.trendRefreshCycle) || 0, Number(persistedHist.cycle) || 0) + 1;
+    } else if (!state.trendRefreshCycle && persistedHist.cycle) {
+      state.trendRefreshCycle = persistedHist.cycle;
     }
 
     const captureCurrentKeywordsByTab = (srcObj = state.trendRadar) => ({
@@ -4537,31 +4460,42 @@ ${JSON.stringify(currentArticlePayload, null, 2)}
       googleTrends: (srcObj?.googleTrends || []).map(it => it.keyword).filter(Boolean)
     });
 
+    const captureCurrentUrls = (srcObj = state.trendRadar) => [
+      ...(srcObj?.brandPromoTrends || []),
+      ...(srcObj?.portalRetailTrends || []),
+      ...(srcObj?.shortFormTrends || []),
+      ...(srcObj?.newsletterTrends || []),
+      ...(srcObj?.googleTrends || [])
+    ].map(it => sanitizeArticleUrl(it?.url || '')).filter(Boolean);
+
     let prevByTab = captureCurrentKeywordsByTab(state.trendRadar);
     let prevTopKeywords = Object.values(prevByTab).flat();
 
-    // 5일 이상 지난 오래된 스냅샷 항목은 새로고침 시 병합 대상에서 제외하여 지난주 이슈 재노출 원천 차단
-    function isWithinRecentDays(pubDateStr = '', maxDays = 5) {
+    // 4일 이상 지난 오래된 스냅샷 항목은 실시간 새로고침 시 병합 대상에서 제외하여 과거 이슈 재노출 원천 차단
+    function isWithinRecentDays(pubDateStr = '', maxDays = 4) {
       const m = String(pubDateStr || '').slice(0, 10).match(/^(\d{4})-(\d{2})-(\d{2})$/);
-      if (!m) return true;
+      if (!m) return false;
       const itemTime = Date.parse(`${m[1]}-${m[2]}-${m[3]}T00:00:00Z`);
       const todayTime = Date.parse(`${todayStr}T00:00:00Z`);
-      if (Number.isNaN(itemTime) || Number.isNaN(todayTime)) return true;
+      if (Number.isNaN(itemTime) || Number.isNaN(todayTime)) return false;
       return (todayTime - itemTime) <= maxDays * 24 * 60 * 60 * 1000;
     }
 
-    const mergeTabTo10 = (freshList = [], fallbackList = [], tabKey = '', excludeNormSet = new Set()) => {
+    const mergeTabTo10 = (freshList = [], fallbackList = [], tabKey = '', excludeNormSet = new Set(), excludeUrlSet = new Set()) => {
       const cleanFresh = typeof sanitizeAndFilterTrendList === 'function'
         ? sanitizeAndFilterTrendList(freshList, tabKey)
         : freshList;
-      const recentFallback = (cleanFresh.length > 0 && isLiveRefresh)
-        ? (fallbackList || []).filter(it => isWithinRecentDays(it?.pubDateShort, 5))
+      // 실시간 새로고침(isLiveRefresh) 시에는 이미 새로 수집된 기사(cleanFresh)를 최우선 사용하며,
+      // 부족분이 있을 때만 최근 4일 이내이면서 직전에 노출되지 않은 스냅샷 기사만 보조로 채움
+      const recentFallback = isLiveRefresh
+        ? (fallbackList || []).filter(it => isWithinRecentDays(it?.pubDateShort, 4) && !excludeUrlSet.has(sanitizeArticleUrl(it?.url || '')))
         : (fallbackList || []);
       const cleanFallback = typeof sanitizeAndFilterTrendList === 'function'
         ? sanitizeAndFilterTrendList(recentFallback, tabKey)
         : recentFallback;
 
       const seenInTab = new Set();
+      const seenUrlsInTab = new Set();
       const freshBrandNew = [];
       const freshExisting = [];
       const fallbackBrandNew = [];
@@ -4569,16 +4503,20 @@ ${JSON.stringify(currentArticlePayload, null, 2)}
 
       for (const item of cleanFresh) {
         const nk = String(item?.keyword || '').replace(/\s+/g, '').toLowerCase();
-        if (!nk || seenInTab.has(nk)) continue;
+        const nu = sanitizeArticleUrl(item?.url || '');
+        if (!nk || seenInTab.has(nk) || (nu && seenUrlsInTab.has(nu))) continue;
         seenInTab.add(nk);
-        if (isLiveRefresh && excludeNormSet.has(nk)) freshExisting.push(item);
+        if (nu) seenUrlsInTab.add(nu);
+        if (isLiveRefresh && (excludeNormSet.has(nk) || (nu && excludeUrlSet.has(nu)))) freshExisting.push(item);
         else freshBrandNew.push(item);
       }
       for (const item of cleanFallback) {
         const nk = String(item?.keyword || '').replace(/\s+/g, '').toLowerCase();
-        if (!nk || seenInTab.has(nk)) continue;
+        const nu = sanitizeArticleUrl(item?.url || '');
+        if (!nk || seenInTab.has(nk) || (nu && seenUrlsInTab.has(nu))) continue;
         seenInTab.add(nk);
-        if (isLiveRefresh && excludeNormSet.has(nk)) fallbackExisting.push(item);
+        if (nu) seenUrlsInTab.add(nu);
+        if (isLiveRefresh && (excludeNormSet.has(nk) || (nu && excludeUrlSet.has(nu)))) fallbackExisting.push(item);
         else fallbackBrandNew.push(item);
       }
 
@@ -4624,9 +4562,7 @@ ${JSON.stringify(currentArticlePayload, null, 2)}
         }
       } catch (snapErr) {}
 
-      // 2) 초기 진입 시 캐시/스냅샷의 최신성 점검:
-      //    - 오늘 날짜(todayStr)에 수집된 6시간 이내 캐시/스냅샷이고 F5 새로고침이 아니면 즉시 사용
-      //    - 오랜만에 접속하여 캐시/스냅샷 날짜가 오늘이 아니거나 6시간이 지났다면, 먼저 스냅샷을 화면에 보여준 뒤 즉시 실시간 최신 수집(isLiveRefresh = true)을 자동 실행!
+      // 2) 초기 진입 또는 F5 새로고침 시(!isLiveRefresh): 과금 0원으로 로컬 캐시와 스냅샷 중 더 최신 데이터를 즉시 표시
       if (!isLiveRefresh) {
         let cachedObj = null;
         try {
@@ -4636,14 +4572,13 @@ ${JSON.stringify(currentArticlePayload, null, 2)}
 
         const cacheTs = Number(cachedObj?.timestamp || 0);
         const cacheDateStr = cacheTs > 0 ? new Date(cacheTs).toISOString().slice(0, 10) : '';
-        const snapDateStr = snapshotTs > 0 ? new Date(snapshotTs).toISOString().slice(0, 10) : '';
-        const isCacheFreshToday = cacheTs > 0 && cacheDateStr === todayStr && (Date.now() - cacheTs < CLIENT_TREND_TTL_MS);
-        const isSnapFreshToday = snapshotTs > 0 && snapDateStr === todayStr && (Date.now() - snapshotTs < CLIENT_TREND_TTL_MS);
 
-        if (isCacheFreshToday && cacheTs >= snapshotTs && cachedObj?.data) {
+        if (cachedObj?.data && cacheTs >= snapshotTs && cacheTs > 0) {
           state.trendRadar = sanitizeAllTrendRadarObj(cachedObj.data);
           state.trendUpdatedAt = formatTrendTimestamp(cacheTs);
-          state.trendSourceLabel = '오늘자 최신 캐시 (접속 과금 0원)';
+          state.trendSourceLabel = cacheDateStr === todayStr
+            ? '오늘자 최신 캐시 (접속 과금 0원)'
+            : '수동 새로고침 대기 (접속 시 과금 0원 · 버튼 클릭 시 즉시 최신화)';
           loadedFromCacheOrSnapshot = true;
           const curStats = getClientUsageStats();
           curStats.cacheHitsOnRefresh = (curStats.cacheHitsOnRefresh || 0) + 1;
@@ -4656,34 +4591,35 @@ ${JSON.stringify(currentArticlePayload, null, 2)}
           const curStats = getClientUsageStats();
           curStats.cacheHitsOnRefresh = (curStats.cacheHitsOnRefresh || 0) + 1;
           saveClientUsageStats(curStats);
-        } else if (cachedObj?.data) {
-          state.trendRadar = sanitizeAllTrendRadarObj(cachedObj.data);
-          state.trendUpdatedAt = formatTrendTimestamp(cacheTs || Date.now());
-          state.trendSourceLabel = '수동 새로고침 대기 (접속 시 과금 0원 · 버튼 클릭 시 즉시 최신화)';
-          loadedFromCacheOrSnapshot = true;
         }
       }
 
-      // 3) 실시간 최신 수집 실행 (새로고침 버튼 클릭 / F5 새로고침 / 오랜만에 접속하여 캐시 만료 시 모두 작동!)
+      // 3) [🔄 실시간 트렌드 새로고침] 버튼 클릭 시: 국내 주요 언론사 24곳 실시간 검색으로 5개 탭 전체를 새로운 최신 기사로 교체!
       let loadedFromClientPplx = loadedFromCacheOrSnapshot;
       if (isLiveRefresh || !loadedFromCacheOrSnapshot) {
-        prevByTab = captureCurrentKeywordsByTab(state.trendRadar?.shortFormTrends?.length ? state.trendRadar : snapshotDataObj);
+        const activeRadarSource = state.trendRadar?.shortFormTrends?.length ? state.trendRadar : snapshotDataObj;
+        prevByTab = captureCurrentKeywordsByTab(activeRadarSource);
         prevTopKeywords = Object.values(prevByTab).flat();
-        if (prevTopKeywords.length > 0) {
-          state.seenTrendKeywordsHistory = [...prevTopKeywords, ...(state.seenTrendKeywordsHistory || [])].slice(0, 50);
-        }
-        const excludePool = Array.from(new Set([...prevTopKeywords, ...(state.seenTrendKeywordsHistory || []).slice(0, 50)]));
+        const currentDisplayedUrls = captureCurrentUrls(activeRadarSource);
+
+        // 연속 클릭 시 모든 최신 풀을 다 돈 경우(4회 주기마다) 과거 누적 제외 이력을 순환 리셋하되, 직전 화면의 50개는 항상 100% 배제!
+        const recentHistoryUrls = (state.trendRefreshCycle % 4 === 1) ? [] : (persistedHist.urls || []).slice(0, 100);
+        const recentHistoryKeywords = (state.trendRefreshCycle % 4 === 1) ? [] : (persistedHist.keywords || []).slice(0, 100);
+
+        const excludeUrlsList = Array.from(new Set([...currentDisplayedUrls, ...recentHistoryUrls]));
+        const excludeUrlSet = new Set(excludeUrlsList);
+        const excludePool = Array.from(new Set([...prevTopKeywords, ...recentHistoryKeywords]));
         const excludeNormSet = new Set(excludePool.map(k => String(k || '').replace(/\s+/g, '').toLowerCase()).filter(Boolean));
 
         try {
-          const pplxTrends = await fetchClientPerplexityTrends(clientKey, prevByTab, state.trendRefreshCycle || 1);
+          const pplxTrends = await fetchClientPerplexityTrends(clientKey, excludePool, state.trendRefreshCycle || 1, excludeUrlsList);
           const sanitizedPplx = sanitizeAllTrendRadarObj(pplxTrends);
           const mergedRadar = {
-            googleTrends: mergeTabTo10(sanitizedPplx.googleTrends, snapshotDataObj?.googleTrends || state.trendRadar?.googleTrends || [], 'google', excludeNormSet),
-            portalRetailTrends: mergeTabTo10(sanitizedPplx.portalRetailTrends, snapshotDataObj?.portalRetailTrends || state.trendRadar?.portalRetailTrends || [], 'portal', excludeNormSet),
-            shortFormTrends: mergeTabTo10(sanitizedPplx.shortFormTrends, snapshotDataObj?.shortFormTrends || state.trendRadar?.shortFormTrends || [], 'shortform', excludeNormSet),
-            newsletterTrends: mergeTabTo10(sanitizedPplx.newsletterTrends, snapshotDataObj?.newsletterTrends || state.trendRadar?.newsletterTrends || [], 'newsletter', excludeNormSet),
-            brandPromoTrends: mergeTabTo10(sanitizedPplx.brandPromoTrends, snapshotDataObj?.brandPromoTrends || state.trendRadar?.brandPromoTrends || [], 'brandpromo', excludeNormSet)
+            googleTrends: mergeTabTo10(sanitizedPplx.googleTrends, snapshotDataObj?.googleTrends || [], 'google', excludeNormSet, excludeUrlSet),
+            portalRetailTrends: mergeTabTo10(sanitizedPplx.portalRetailTrends, snapshotDataObj?.portalRetailTrends || [], 'portal', excludeNormSet, excludeUrlSet),
+            shortFormTrends: mergeTabTo10(sanitizedPplx.shortFormTrends, snapshotDataObj?.shortFormTrends || [], 'shortform', excludeNormSet, excludeUrlSet),
+            newsletterTrends: mergeTabTo10(sanitizedPplx.newsletterTrends, snapshotDataObj?.newsletterTrends || [], 'newsletter', excludeNormSet, excludeUrlSet),
+            brandPromoTrends: mergeTabTo10(sanitizedPplx.brandPromoTrends, snapshotDataObj?.brandPromoTrends || [], 'brandpromo', excludeNormSet, excludeUrlSet)
           };
           const hasValidItems =
             (mergedRadar.shortFormTrends?.length || 0) > 0 ||
@@ -4694,6 +4630,13 @@ ${JSON.stringify(currentArticlePayload, null, 2)}
             const nowTs = Date.now();
             state.trendUpdatedAt = formatTrendTimestamp(nowTs);
             state.trendSourceLabel = `실시간 최신 수집 완료 (#${state.trendRefreshCycle || 1})`;
+            const newFetchedUrls = captureCurrentUrls(mergedRadar);
+            const newFetchedKeywords = Object.values(captureCurrentKeywordsByTab(mergedRadar)).flat();
+            saveTrendRefreshHistory({
+              cycle: state.trendRefreshCycle || 1,
+              urls: [...newFetchedUrls, ...currentDisplayedUrls, ...(persistedHist.urls || [])].slice(0, 180),
+              keywords: [...newFetchedKeywords, ...prevTopKeywords, ...(persistedHist.keywords || [])].slice(0, 180)
+            });
             try {
               localStorage.setItem(CLIENT_TREND_CACHE_KEY, JSON.stringify({
                 timestamp: nowTs,
@@ -4765,19 +4708,19 @@ ${JSON.stringify(currentArticlePayload, null, 2)}
   }
 
   async function initApp() {
-    // 구버전 캐시 및 날짜가 지난 만료 캐시 즉시 정리 후 오늘자 최신 캐시만 초기 복원
+    // 구버전 캐시 정리 및 직전 수동 수집한 최신 캐시·새로고침 순환 이력 복원
     try {
       localStorage.removeItem('mk_pplx_trend_cache_v1');
       localStorage.removeItem('mk_pplx_trend_cache_v2');
       localStorage.removeItem('mk_pplx_trend_cache_v3');
       localStorage.removeItem('mk_pplx_trend_cache_v4');
-      const todayStr = new Date().toISOString().slice(0, 10);
+      const hist = loadTrendRefreshHistory();
+      if (hist.cycle > 0) state.trendRefreshCycle = hist.cycle;
+      if (hist.keywords?.length) state.seenTrendKeywordsHistory = hist.keywords;
       const cachedRaw = localStorage.getItem(CLIENT_TREND_CACHE_KEY);
       if (cachedRaw) {
         const cachedObj = JSON.parse(cachedRaw);
-        const cacheTs = Number(cachedObj?.timestamp || 0);
-        const cacheDateStr = cacheTs > 0 ? new Date(cacheTs).toISOString().slice(0, 10) : '';
-        if (cachedObj && cachedObj.data && cacheDateStr === todayStr && (Date.now() - cacheTs < CLIENT_TREND_TTL_MS)) {
+        if (cachedObj && cachedObj.data) {
           state.trendRadar = {
             googleTrends: cachedObj.data.googleTrends || [],
             portalRetailTrends: cachedObj.data.portalRetailTrends || [],
@@ -4785,8 +4728,6 @@ ${JSON.stringify(currentArticlePayload, null, 2)}
             newsletterTrends: cachedObj.data.newsletterTrends || [],
             brandPromoTrends: cachedObj.data.brandPromoTrends || []
           };
-        } else {
-          localStorage.removeItem(CLIENT_TREND_CACHE_KEY);
         }
       }
     } catch (e) {}
